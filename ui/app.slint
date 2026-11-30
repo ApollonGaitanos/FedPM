@@ -1,0 +1,530 @@
+import { Button, LineEdit, ListView, CheckBox, ScrollView, Palette, AboutSlint } from "std-widgets.slint";
+
+export struct AppRow {
+    name: string,
+    version: string,
+    source: string,
+    source-label: string,
+    size: string,
+    location: string,
+    summary: string,
+}
+
+export struct OrphanRow {
+    name: string,
+    version: string,
+    source: string,
+    source-label: string,
+    size: string,
+    reason: string,
+}
+
+export struct SourceChip {
+    key: string,
+    label: string,
+    count: int,
+    ok: bool,
+}
+
+// Χρώμα ανά πηγή (ίδιο σε light/dark· το badge χρησιμοποιεί tonal φόντο).
+component SourceBadge inherits Rectangle {
+    in property <string> key;
+    in property <string> label;
+    property <color> tone: key == "rpm" ? #3b82f6
+        : key == "flatpak" ? #22a55a
+        : key == "snap" ? #e95420
+        : key == "appimage" ? #a855f7
+        : #a1887f;
+    height: 24px;
+    min-width: 88px;
+    border-radius: 12px;
+    background: tone.transparentize(0.8);
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            color: root.tone;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 64px;
+    opacity: enabled ? 1 : 0.4;
+    VerticalLayout {
+        alignment: center;
+        spacing: 4px;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 56px;
+                height: 32px;
+                border-radius: 16px;
+                background: root.active ? Palette.accent-background.transparentize(0.7)
+                    : (ta.has-hover && root.enabled) ? Palette.foreground.transparentize(0.92) : transparent;
+                Text {
+                    text: root.icon;
+                    font-size: 18px;
+                    color: Palette.foreground;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: root.active ? 700 : 400;
+            color: Palette.foreground;
+            horizontal-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+component FilterChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> dim;
+    callback clicked;
+    height: 32px;
+    border-radius: 8px;
+    border-width: selected ? 0px : 1px;
+    border-color: Palette.border;
+    background: selected ? Palette.accent-background.transparentize(0.7)
+        : ta.has-hover ? Palette.foreground.transparentize(0.94) : transparent;
+    opacity: dim ? 0.5 : 1;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: (root.selected ? "✓  " : "") + root.label;
+            font-size: 13px;
+            color: Palette.foreground;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component AppCard inherits Rectangle {
+    in property <AppRow> app;
+    in property <bool> selected;
+    callback clicked;
+    height: 64px;
+    Rectangle {
+        x: 6px;
+        y: 3px;
+        width: parent.width - 12px;
+        height: parent.height - 6px;
+        border-radius: 12px;
+        background: root.selected ? Palette.accent-background.transparentize(0.75)
+            : ta.has-hover ? Palette.foreground.transparentize(0.94) : transparent;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                SourceBadge { key: root.app.source; label: root.app.source-label; }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: root.app.name;
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.app.summary != "" ? root.app.summary : root.app.location;
+                    font-size: 12px;
+                    color: Palette.foreground.transparentize(0.4);
+                    overflow: elide;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                width: 150px;
+                spacing: 2px;
+                Text {
+                    text: root.app.version;
+                    font-size: 12px;
+                    color: Palette.foreground.transparentize(0.3);
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.app.size;
+                    font-size: 12px;
+                    color: Palette.foreground.transparentize(0.4);
+                    horizontal-alignment: right;
+                }
+            }
+        }
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component OrphanCard inherits Rectangle {
+    in property <OrphanRow> item;
+    height: 64px;
+    Rectangle {
+        x: 6px;
+        y: 3px;
+        width: parent.width - 12px;
+        height: parent.height - 6px;
+        border-radius: 12px;
+        background: ta.has-hover ? Palette.foreground.transparentize(0.94) : transparent;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                SourceBadge { key: root.item.source; label: root.item.source-label; }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: root.item.name + (root.item.version != "" ? "  ·  " + root.item.version : "");
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.item.reason;
+                    font-size: 12px;
+                    color: Palette.foreground.transparentize(0.4);
+                    overflow: elide;
+                }
+            }
+            Text {
+                width: 90px;
+                text: root.item.size;
+                font-size: 12px;
+                color: Palette.foreground.transparentize(0.3);
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+    }
+    ta := TouchArea { }
+}
+
+component SectionTitle inherits Text {
+    font-size: 13px;
+    font-weight: 700;
+    color: Palette.accent-background;
+}
+
+component DetailPane inherits Rectangle {
+    in property <bool> has;
+    in property <AppRow> app;
+    in property <bool> loading;
+    in property <[string]> uses;
+    in property <[string]> used-by;
+    in property <[string]> notes;
+    border-radius: 16px;
+    background: Palette.alternate-background;
+    clip: true;
+
+    if !root.has: Text {
+        text: "Επίλεξε μια εφαρμογή για να δεις\nτι χρησιμοποιεί και ποιος τη χρειάζεται.";
+        color: Palette.foreground.transparentize(0.5);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.has: ScrollView {
+        VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+            alignment: start;
+
+            HorizontalLayout {
+                alignment: start;
+                SourceBadge { key: root.app.source; label: root.app.source-label; }
+            }
+            Text {
+                text: root.app.name;
+                font-size: 22px;
+                font-weight: 700;
+                color: Palette.foreground;
+                wrap: word-wrap;
+            }
+            if root.app.summary != "": Text {
+                text: root.app.summary;
+                color: Palette.foreground.transparentize(0.3);
+                wrap: word-wrap;
+            }
+            Text {
+                text: "Έκδοση: " + (root.app.version != "" ? root.app.version : "—")
+                    + "\nΜέγεθος: " + (root.app.size != "" ? root.app.size : "—")
+                    + "\nΘέση: " + root.app.location;
+                font-size: 13px;
+                color: Palette.foreground.transparentize(0.2);
+                wrap: word-wrap;
+            }
+
+            if root.loading: Text {
+                text: "Υπολογισμός εξαρτήσεων…";
+                color: Palette.foreground.transparentize(0.4);
+            }
+
+            if !root.loading && root.uses.length > 0: SectionTitle {
+                text: "ΧΡΗΣΙΜΟΠΟΙΕΙ (" + root.uses.length + ")";
+            }
+            for u in root.uses: Text {
+                text: "•  " + u;
+                font-size: 13px;
+                color: Palette.foreground;
+                wrap: word-wrap;
+            }
+
+            if !root.loading && root.used-by.length > 0: SectionTitle {
+                text: "ΤΗ ΧΡΕΙΑΖΟΝΤΑΙ (" + root.used-by.length + ")";
+            }
+            for u in root.used-by: Text {
+                text: "•  " + u;
+                font-size: 13px;
+                color: Palette.foreground;
+                wrap: word-wrap;
+            }
+
+            if !root.loading && root.notes.length > 0: SectionTitle { text: "ΣΗΜΕΙΩΣΕΙΣ"; }
+            for n in root.notes: Text {
+                text: n;
+                font-size: 13px;
+                color: Palette.foreground.transparentize(0.25);
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "FedPM";
+    preferred-width: 1240px;
+    preferred-height: 800px;
+    min-width: 960px;
+    min-height: 600px;
+    background: Palette.background;
+
+    in property <[AppRow]> apps;
+    in property <[OrphanRow]> orphans;
+    in property <[SourceChip]> chips;
+    in property <bool> loading: true;
+    in property <string> status-text;
+    in property <string> orphan-summary;
+
+    in-out property <int> page: 0;
+    in-out property <string> active-source: "all";
+    in-out property <bool> gui-only: true;
+    in-out property <int> selected: -1;
+
+    in property <bool> has-detail;
+    in property <AppRow> detail;
+    in property <bool> detail-loading;
+    in property <[string]> detail-uses;
+    in property <[string]> detail-used-by;
+    in property <[string]> detail-notes;
+
+    callback filter-changed(string);
+    callback source-changed(string);
+    callback gui-only-changed(bool);
+    callback select(int);
+    callback refresh();
+
+    HorizontalLayout {
+        // ── Navigation rail ──
+        Rectangle {
+            width: 92px;
+            background: Palette.alternate-background;
+            VerticalLayout {
+                padding-top: 20px;
+                spacing: 6px;
+                alignment: start;
+                NavItem { icon: "▦"; label: "Εφαρμογές"; active: root.page == 0; clicked => { root.page = 0; } }
+                NavItem { icon: "⚠"; label: "Ορφανά"; active: root.page == 1; clicked => { root.page = 1; } }
+                NavItem { icon: "⌕"; label: "Αναζήτηση"; enabled: false; }
+                NavItem { icon: "✧"; label: "Καθαρισμός"; enabled: false; }
+                NavItem { icon: "ⓘ"; label: "Σχετικά"; active: root.page == 2; clicked => { root.page = 2; } }
+            }
+        }
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+
+            // ── Εφαρμογές ──
+            if root.page == 0: VerticalLayout {
+                spacing: 14px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: "Εφαρμογές";
+                        font-size: 26px;
+                        font-weight: 700;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    LineEdit {
+                        width: 320px;
+                        placeholder-text: "Φίλτρο ονόματος…";
+                        edited(t) => { root.filter-changed(t); }
+                    }
+                    Button {
+                        text: "Ανανέωση";
+                        enabled: !root.loading;
+                        clicked => { root.refresh(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    for c in root.chips: FilterChip {
+                        label: c.label + " · " + c.count;
+                        selected: root.active-source == c.key;
+                        dim: !c.ok;
+                        clicked => {
+                            root.active-source = c.key;
+                            root.source-changed(c.key);
+                        }
+                    }
+                    Rectangle { width: 12px; }
+                    CheckBox {
+                        text: "Μόνο γραφικές (RPM)";
+                        checked <=> root.gui-only;
+                        toggled => { root.gui-only-changed(self.checked); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 16px;
+                    vertical-stretch: 1;
+                    Rectangle {
+                        horizontal-stretch: 3;
+                        border-radius: 16px;
+                        background: Palette.alternate-background;
+                        clip: true;
+                        if root.loading: Text {
+                            text: "Σάρωση συστήματος…";
+                            color: Palette.foreground.transparentize(0.4);
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if !root.loading: ListView {
+                            for app[i] in root.apps: AppCard {
+                                app: app;
+                                selected: root.selected == i;
+                                clicked => {
+                                    root.selected = i;
+                                    root.select(i);
+                                }
+                            }
+                        }
+                    }
+                    DetailPane {
+                        horizontal-stretch: 2;
+                        has: root.has-detail;
+                        app: root.detail;
+                        loading: root.detail-loading;
+                        uses: root.detail-uses;
+                        used-by: root.detail-used-by;
+                        notes: root.detail-notes;
+                    }
+                }
+            }
+
+            // ── Ορφανά ──
+            if root.page == 1: VerticalLayout {
+                spacing: 14px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: "Ορφανά";
+                        font-size: 26px;
+                        font-weight: 700;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: root.orphan-summary;
+                        color: Palette.foreground.transparentize(0.3);
+                        vertical-alignment: center;
+                    }
+                }
+                Text {
+                    text: "Πακέτα, runtimes και συντομεύσεις που δεν τα χρειάζεται καμία εφαρμογή. (MVP: μόνο προβολή — η διαγραφή έρχεται στο επόμενο βήμα.)";
+                    color: Palette.foreground.transparentize(0.4);
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 16px;
+                    background: Palette.alternate-background;
+                    clip: true;
+                    if root.loading: Text {
+                        text: "Σάρωση συστήματος…";
+                        color: Palette.foreground.transparentize(0.4);
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if !root.loading: ListView {
+                        for o in root.orphans: OrphanCard { item: o; }
+                    }
+                }
+            }
+
+            // ── Σχετικά ──
+            if root.page == 2: VerticalLayout {
+                spacing: 16px;
+                alignment: start;
+                Text {
+                    text: "FedPM";
+                    font-size: 26px;
+                    font-weight: 700;
+                    color: Palette.foreground;
+                }
+                Text {
+                    text: "Ενιαία διαχείριση εφαρμογών: RPM (dnf), Flatpak, Snap, AppImage και χειροκίνητες εγκαταστάσεις.";
+                    color: Palette.foreground.transparentize(0.3);
+                    wrap: word-wrap;
+                }
+                AboutSlint { }
+            }
+
+            Text {
+                text: root.status-text;
+                font-size: 11px;
+                color: Palette.foreground.transparentize(0.5);
+                overflow: elide;
+            }
+        }
+    }
+}

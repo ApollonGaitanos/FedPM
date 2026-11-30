@@ -1,0 +1,17 @@
+[package]
+name = "fedpm"
+version = "0.1.0"
+edition = "2021"
+description = "One place to manage every app on Fedora: RPM, Flatpak, Snap, AppImage and manual installs"
+
+[dependencies]
+slint = "1"
+anyhow = "1"
+walkdir = "2"
+
+[build-dependencies]
+slint-build = "1"
+
+[profile.release]
+lto = "thin"
+strip = true
