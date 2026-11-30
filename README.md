@@ -4,7 +4,7 @@
 
 FedPM is a desktop package manager written in Rust with a Material-style UI ([Slint](https://slint.dev)). Instead of juggling `dnf`, `flatpak`, `snap`, a folder full of AppImages and random tarballs in `~/.local/opt`, you get a single list of everything, what each app depends on, and what is left over.
 
-> **Status:** early MVP — **read-only**. It inventories your system and shows dependencies and orphans. Removing, cleaning up and installing are next on the roadmap.
+> **Status:** early. It inventories your system, shows dependencies and orphans, and removes orphans with undo. Removing apps, cleanup and installing are next.
 
 ## Features
 
@@ -25,15 +25,35 @@ Filter by source, search by name, and hide non-GUI RPM packages with one click.
 - **Manual installs:** the *system* RPM packages a tarball app actually relies on, found by inspecting the shared libraries its executables load. FedPM also warns about missing libraries. These dependencies are invisible to dnf, so this tells you what not to remove.
 - **AppImage / Snap:** shown as self-contained, with notes on what they still need (FUSE, base snaps, interfaces).
 
-### Orphans
-- RPM dependencies nothing needs anymore (`dnf repoquery --unneeded`), each with a second opinion: packages that ship commands you may run yourself, 32-bit libraries games may load silently, and libraries your manually installed apps link against are flagged for review instead of being presented as safe.
+### Orphans, with a second opinion
+dnf only knows about RPM dependencies, so "unneeded" doesn't always mean unused. FedPM checks every orphan again before calling it safe:
+
+- **Last used.** File access times show when a package's programs or libraries were really read ("Last used today", "No use seen since 28 Nov"). Bulk readers that touch everything at once, like `ldconfig` after an update or Steam probing its 32-bit libraries, are detected and ignored. On this author's machine this caught `gvfs-client` and the PipeWire aptX codec, both loaded every day while dnf calls them unneeded.
+- **Manual apps.** Libraries that tarball apps link against are read straight from their ELF headers (no `ldd`, so nothing gets loaded and access times stay honest). For example, `tbb` is flagged because Blender needs it.
+- **Commands and 32-bit libraries.** Packages that ship commands you may run yourself, and 32-bit libraries that games load without declaring, are marked for review.
+
+What it lists:
+- RPM dependencies nothing needs anymore (`dnf repoquery --unneeded`).
 - Flatpak runtimes and extensions no app uses. FedPM follows the `[Extension …]` metadata of every runtime in use, so GL drivers and codecs needed by the KDE or GNOME runtimes are **not** reported as unused.
 - Disabled old snap revisions.
 - Broken menu shortcuts (`.desktop` files pointing to programs that no longer exist).
 - Empty leftover folders in `/opt` and friends.
 
+### Safe removal with undo
+Select orphans (or let *Select safe items* pick the ones without warnings) and FedPM shows exactly what will go, including anything dnf would take along, before touching anything. Every removal is recorded in **History** with an **Undo** button:
+
+| Removed | Undo |
+|---|---|
+| RPM packages (`pkexec dnf remove`) | `dnf history undo` of that exact transaction |
+| Flatpak runtimes | reinstalled from the same remote |
+| Your files (e.g. broken launchers) | moved to the desktop trash, restored from it |
+| Empty root-owned folders | recreated |
+
+Privileged steps go through `pkexec`, so FedPM itself never runs as root.
+
 ## Roadmap
-- [ ] Remove apps and packages, with a preview of everything that goes with them (privileged actions via `pkexec`/polkit; the UI never runs as root)
+- [x] Remove orphans with a preview and undo
+- [ ] Remove apps (all sources), with the same preview and undo
 - [ ] One-click cleanup: orphans, dnf cache, unused Flatpak runtimes, old kernels, leftover config in `~/.config`
 - [ ] Search & install from Fedora repos and Flathub in one search box
 - [ ] Update view across all sources
@@ -62,7 +82,10 @@ cargo run -- --dump blender    # …plus dependency details for matching apps
 ```
 ui/app.slint            Material UI (Slint)
 src/main.rs             UI wiring, filtering, background scanning
-src/model.rs            App / Orphan / Details types
+src/model.rs            App / Orphan / Target types
+src/actions.rs          removal, undo, history, desktop trash
+src/usage.rs            "last used" from access times, bulk-read filtering
+src/elf.rs              reads DT_NEEDED from ELF headers, resolves via ld.so.cache
 src/util.rs             command helpers, .desktop parsing, ELF/AppImage detection
 src/backends/
   mod.rs                Backend trait + parallel scan of all sources

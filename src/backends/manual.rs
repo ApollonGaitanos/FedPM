@@ -2,13 +2,13 @@
 //! dropped into ~/.local/bin, Python venvs, … anything no package manager tracks.
 
 use super::Backend;
-use crate::model::{App, Details, Orphan, Source};
+use crate::elf;
+use crate::model::{App, Details, Orphan, Source, Target};
 use crate::util::{
-    disk_usage, home, is_appimage, is_elf, rpm_owner, rpm_owners, run_lenient,
-    user_desktop_entries, which,
+    disk_usage, home, is_appimage, is_elf, rpm_owner, rpm_owners, user_desktop_entries, which,
 };
 use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -234,9 +234,9 @@ fn has_rpm_owned_child(folder: &Path) -> bool {
         .any(|e| rpm_owner(&e.path()).is_some())
 }
 
-/// A handful of ELF executables belonging to the app, to inspect their libraries.
-fn elf_executables(app: &App) -> Vec<PathBuf> {
-    const LIMIT: usize = 6;
+/// Native executables and libraries belonging to the app.
+fn elf_files(app: &App) -> Vec<PathBuf> {
+    const LIMIT: usize = 400;
     let mut found: Vec<PathBuf> = Vec::new();
     let main = PathBuf::from(&app.meta);
     if !app.meta.is_empty() && is_elf(&main) {
@@ -244,21 +244,27 @@ fn elf_executables(app: &App) -> Vec<PathBuf> {
     }
     let folder = PathBuf::from(&app.id);
     if folder.is_dir() {
-        for entry in walkdir::WalkDir::new(&folder)
-            .max_depth(2)
+        let candidates = walkdir::WalkDir::new(&folder)
             .into_iter()
             .filter_map(|e| e.ok())
-        {
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| {
+                let is_library = e.file_name().to_string_lossy().contains(".so");
+                let is_executable = e
+                    .metadata()
+                    .is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
+                is_library || is_executable
+            });
+        for entry in candidates {
             if found.len() >= LIMIT {
                 break;
             }
-            let executable = entry
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-            if executable && is_elf(entry.path()) && !found.iter().any(|f| f == entry.path()) {
+            if is_elf(entry.path()) && !found.iter().any(|f| f == entry.path()) {
                 found.push(entry.path().to_path_buf());
             }
         }
+    } else if folder.is_file() && is_elf(&folder) && !found.contains(&folder) {
+        found.push(folder);
     }
     found
 }
@@ -313,12 +319,14 @@ impl Backend for Manual {
             .filter(|path| is_empty_folder(path))
             .map(|path| Orphan {
                 source: Source::Manual,
+                target: Some(Target::File { path: path.clone() }),
                 id: path.to_string_lossy().into_owned(),
                 name: path.display().to_string(),
                 version: String::new(),
                 size: Some(0),
                 reason: "Empty folder left behind by an uninstall".into(),
                 risk: None,
+                last_used: None,
             });
 
         let broken_launchers = user_desktop_entries()
@@ -327,6 +335,9 @@ impl Backend for Manual {
             .filter(|launcher| launcher.program().is_some_and(|p| which(&p).is_none()))
             .map(|launcher| Orphan {
                 source: Source::Manual,
+                target: Some(Target::File {
+                    path: launcher.path.clone(),
+                }),
                 id: launcher.path.to_string_lossy().into_owned(),
                 name: if launcher.name.is_empty() {
                     file_name(&launcher.path)
@@ -341,42 +352,41 @@ impl Backend for Manual {
                     launcher.path.display()
                 ),
                 risk: None,
+                last_used: None,
             });
 
         Ok(empty_folders.chain(broken_launchers).collect())
     }
 
-    /// The system RPM packages the app really uses, found through the libraries it loads.
+    /// The system RPM packages the app relies on, read from its ELF headers.
     fn details(&self, app: &App) -> Result<Details> {
         let mut details = Details::default();
-        let executables = elf_executables(app);
-        if executables.is_empty() {
-            details.notes.push("No native executable found (it may be a script), so its libraries can't be inspected.".into());
+        let files = elf_files(app);
+        if files.is_empty() {
+            details.notes.push(
+                "No native executable found (it may be a script), so its libraries can't be inspected."
+                    .into(),
+            );
             return Ok(details);
         }
 
-        let mut libraries: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut missing: BTreeSet<String> = BTreeSet::new();
-        for executable in &executables {
-            for line in run_lenient("ldd", &[executable.to_string_lossy().into_owned()])
-                .lines()
-                .map(str::trim)
-            {
-                if line.contains("not found") {
-                    missing.insert(line.split_whitespace().next().unwrap_or(line).to_string());
-                } else if let Some(path) = line
-                    .split_once("=> ")
-                    .and_then(|(_, rest)| rest.split_whitespace().next())
-                {
-                    libraries.insert(PathBuf::from(path));
+        let bundled_names: HashSet<String> = files.iter().map(|f| file_name(f)).collect();
+        let mut system: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut not_found: BTreeSet<String> = BTreeSet::new();
+        let mut bundled_uses = 0;
+        for info in files.iter().filter_map(|f| elf::inspect(f)) {
+            for soname in info.needed {
+                if bundled_names.contains(&soname) {
+                    bundled_uses += 1;
+                } else if let Some(path) = elf::system_library(&soname, info.is_64_bit) {
+                    system.insert(path.clone());
+                } else {
+                    not_found.insert(soname);
                 }
             }
         }
 
-        let folder = PathBuf::from(&app.id);
-        let (bundled, system): (Vec<PathBuf>, Vec<PathBuf>) = libraries
-            .into_iter()
-            .partition(|lib| lib.starts_with(&folder));
+        let system: Vec<PathBuf> = system.into_iter().collect();
         details.uses = rpm_owners(&system)
             .into_iter()
             .flatten()
@@ -385,15 +395,15 @@ impl Backend for Manual {
             .collect();
 
         details.notes.push(format!(
-            "Inspected {} executable(s): {} system libraries, {} bundled with the app.",
-            executables.len(),
+            "Inspected {} native file(s): they link {} system libraries directly and use {} bundled ones.",
+            files.len(),
             system.len(),
-            bundled.len()
+            bundled_uses
         ));
-        if !missing.is_empty() {
+        if !not_found.is_empty() {
             details.notes.push(format!(
-                "⚠ Missing libraries: {}",
-                missing.into_iter().collect::<Vec<_>>().join(", ")
+                "Not found on the system or in the app folder: {}. The app may load them from elsewhere, or they may be missing.",
+                not_found.into_iter().collect::<Vec<_>>().join(", ")
             ));
         }
         details.notes.push(

@@ -1,7 +1,7 @@
 //! Snap packages (only active when snapd is installed).
 
 use super::Backend;
-use crate::model::{App, Details, Orphan, Source};
+use crate::model::{App, Details, Orphan, Source, Target};
 use crate::util::{run, which};
 use anyhow::Result;
 
@@ -83,12 +83,17 @@ impl Backend for Snap {
             .filter(|row| row.notes.contains("disabled"))
             .map(|row| Orphan {
                 source: Source::Snap,
+                target: Some(Target::Snap {
+                    name: row.name.clone(),
+                    revision: row.revision.clone(),
+                }),
                 id: format!("{}_{}", row.name, row.revision),
                 name: format!("{} (rev {})", row.name, row.revision),
                 size: row.file_size(),
                 version: row.version,
                 reason: "Old disabled revision kept after an update".into(),
                 risk: None,
+                last_used: None,
             })
             .collect())
     }

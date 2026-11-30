@@ -1,7 +1,7 @@
 //! Flatpak apps and runtimes, system and user installations.
 
 use super::Backend;
-use crate::model::{App, Details, Orphan, Source};
+use crate::model::{App, Details, Orphan, Source, Target};
 use crate::util::{parse_size, run, which};
 use anyhow::Result;
 use std::collections::HashSet;
@@ -21,16 +21,18 @@ struct Installed {
     /// Full ref, e.g. "org.kde.Platform/x86_64/6.10".
     reference: String,
     branch: String,
+    /// Remote it was installed from, e.g. "flathub".
+    origin: String,
 }
 
 fn list(kind: &str) -> Result<Vec<Installed>> {
-    let columns = "--columns=application,name,version,size,runtime,installation,ref,branch";
+    let columns = "--columns=application,name,version,size,runtime,installation,ref,branch,origin";
     let out = run("flatpak", &["list", kind, columns])?;
     Ok(out
         .lines()
         .filter_map(|line| {
             let f: Vec<&str> = line.split('\t').collect();
-            (f.len() >= 8).then(|| Installed {
+            (f.len() >= 9).then(|| Installed {
                 id: f[0].into(),
                 name: f[1].into(),
                 version: f[2].into(),
@@ -39,6 +41,7 @@ fn list(kind: &str) -> Result<Vec<Installed>> {
                 installation: f[5].into(),
                 reference: f[6].into(),
                 branch: f[7].into(),
+                origin: f[8].into(),
             })
         })
         .collect())
@@ -158,12 +161,18 @@ impl Backend for Flatpak {
             .filter(|r| !reachable.contains(&r.reference))
             .map(|r| Orphan {
                 source: Source::Flatpak,
+                target: Some(Target::Flatpak {
+                    reference: r.reference.clone(),
+                    installation: r.installation.clone(),
+                    origin: r.origin.clone(),
+                }),
                 id: r.reference.clone(),
                 name: format!("{} ({})", r.id, r.branch),
                 version: r.version,
                 size: r.size,
                 reason: "Runtime or extension that no installed app uses".into(),
                 risk: None,
+                last_used: None,
             })
             .collect())
     }

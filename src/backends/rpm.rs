@@ -1,10 +1,12 @@
 //! RPM packages, queried through dnf5 and rpm.
 
 use super::Backend;
-use crate::model::{App, Details, Orphan, Source};
+use crate::model::{App, Details, Orphan, Source, Target};
+use crate::usage::UsageProbe;
 use crate::util::{run, run_lenient, which};
 use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 pub struct Rpm;
 
@@ -104,45 +106,40 @@ fn capabilities(tag: &str, package: &str) -> Vec<String> {
         .collect()
 }
 
-/// Commands each package installs into a bin directory: package → [command].
-fn commands_in(packages: &[String]) -> BTreeMap<String, Vec<String>> {
+/// Install time and file list of each package, keyed by `name.arch`.
+fn package_files(keys: &[String]) -> HashMap<String, (i64, Vec<PathBuf>)> {
     let mut args = vec![
         "-q".to_string(),
         "--qf".into(),
-        "[%{=NEVRA}\t%{FILENAMES}\n]".into(),
+        "[%{=NAME}.%{=ARCH}\t%{=INSTALLTIME}\t%{FILENAMES}\n]".into(),
     ];
-    args.extend(packages.iter().cloned());
-    let mut commands: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    args.extend(keys.iter().cloned());
+    let mut packages: HashMap<String, (i64, Vec<PathBuf>)> = HashMap::new();
     for line in run_lenient("rpm", &args).lines() {
-        let Some((nevra, file)) = line.split_once('\t') else {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(key), Some(installed), Some(file)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
-        let in_bin = ["/usr/bin/", "/usr/sbin/"].iter().any(|dir| {
-            file.strip_prefix(dir)
-                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
-        });
-        if in_bin {
-            let key = packages
-                .iter()
-                .find(|p| nevra_matches(nevra, p))
-                .cloned()
-                .unwrap_or_default();
-            let command = file.rsplit('/').next().unwrap_or(file).to_string();
-            commands.entry(key).or_default().push(command);
-        }
+        let entry = packages
+            .entry(key.to_string())
+            .or_insert_with(|| (installed.parse().unwrap_or(0), Vec::new()));
+        entry.1.push(PathBuf::from(file));
     }
-    commands
+    packages
 }
 
-/// Does a full NEVRA (`vpnc-0.5.3-5.fc45.x86_64`) belong to `name.arch`?
-fn nevra_matches(nevra: &str, name_arch: &str) -> bool {
-    let Some((name, arch)) = name_arch.rsplit_once('.') else {
-        return false;
-    };
-    nevra.ends_with(&format!(".{arch}"))
-        && nevra.strip_prefix(name).is_some_and(|rest| {
-            rest.starts_with('-') && rest[1..].starts_with(|c: char| c.is_ascii_digit())
+/// Names of the commands among a package's files.
+fn commands(files: &[PathBuf]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|f| {
+            f.parent()
+                .is_some_and(|dir| dir == Path::new("/usr/bin") || dir == Path::new("/usr/sbin"))
         })
+        .filter_map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect()
 }
 
 impl Backend for Rpm {
@@ -173,18 +170,21 @@ impl Backend for Rpm {
         let unneeded = query_installed("--unneeded")?;
         let keys: Vec<String> = unneeded.iter().map(Package::nevra_key).collect();
         let unneeded_names: HashSet<&str> = unneeded.iter().map(|p| p.name.as_str()).collect();
-        let commands = commands_in(&keys);
+        let files = package_files(&keys);
+        let mut probe = UsageProbe::new();
 
         Ok(unneeded
             .iter()
             .map(|pkg| {
                 let key = pkg.nevra_key();
+                let (installed_at, pkg_files) = files.get(&key).cloned().unwrap_or_default();
+                let last_use = probe.last_use(&pkg_files, installed_at);
+
                 let dependents = packages_for(
                     "--whatrequires",
                     &capabilities("PROVIDENAME", &key),
                     &pkg.name,
                 );
-
                 let reason = if dependents.is_empty() {
                     "Installed as a dependency; nothing requires it anymore".to_string()
                 } else if dependents
@@ -196,19 +196,25 @@ impl Backend for Rpm {
                     "Installed as a dependency; dnf no longer needs it".to_string()
                 };
 
-                // Multilib twins install the same commands, so the 32-bit warning matters more.
-                let risk = if pkg.arch == "i686" {
+                // Real recent use beats every other hint. Multilib twins install the
+                // same commands, so for 32-bit packages the 32-bit warning matters more.
+                let shipped_commands = commands(&pkg_files);
+                let risk = if last_use.days_since_use().is_some_and(|days| days <= 30) {
+                    Some(
+                        "Something read its files recently, so it is probably still in use.".into(),
+                    )
+                } else if pkg.arch == "i686" {
                     Some(
                         "32-bit library. Steam and Wine games may load it without declaring it."
                             .into(),
                     )
+                } else if !shipped_commands.is_empty() {
+                    Some(format!(
+                        "Ships commands you might run yourself: {}. Keep it if you use them.",
+                        shipped_commands.join(", ")
+                    ))
                 } else {
-                    commands.get(&key).map(|cmds| {
-                        format!(
-                            "Ships commands you might run yourself: {}. Keep it if you use them.",
-                            cmds.join(", ")
-                        )
-                    })
+                    None
                 };
 
                 Orphan {
@@ -223,6 +229,8 @@ impl Backend for Rpm {
                     size: pkg.size,
                     reason,
                     risk,
+                    last_used: last_use.describe(),
+                    target: Some(Target::Rpm { package: key }),
                 }
             })
             .collect())

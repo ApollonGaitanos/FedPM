@@ -1,5 +1,8 @@
 //! Data types shared by the backends and the UI.
 
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     Rpm,
@@ -69,6 +72,44 @@ pub struct Orphan {
     pub reason: String,
     /// Why removing it might still hurt. `None` means it looks safe to remove.
     pub risk: Option<String>,
+    /// e.g. "Last used 3 days ago" or "No use seen since 28 Nov 2026".
+    pub last_used: Option<String>,
+    /// How to remove it; `None` when FedPM can't remove it.
+    pub target: Option<Target>,
+}
+
+/// Something FedPM knows how to remove (and, where possible, bring back).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Target {
+    /// An RPM package as `name.arch`.
+    Rpm {
+        package: String,
+    },
+    Flatpak {
+        reference: String,
+        installation: String,
+        origin: String,
+    },
+    Snap {
+        name: String,
+        revision: String,
+    },
+    /// A launcher file or an empty leftover folder.
+    File {
+        path: PathBuf,
+    },
+}
+
+impl Target {
+    pub fn describe(&self) -> String {
+        match self {
+            Target::Rpm { package } => format!("RPM package {package}"),
+            Target::Flatpak { reference, .. } => format!("Flatpak {reference}"),
+            Target::Snap { name, revision } => format!("Snap {name} (revision {revision})"),
+            Target::File { path } if path.is_dir() => format!("Empty folder {}", path.display()),
+            Target::File { path } => format!("File {}", path.display()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]

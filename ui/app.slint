@@ -19,6 +19,19 @@ export struct OrphanRow {
     reason: string,
     // Empty when the item looks safe to remove.
     risk: string,
+    // e.g. "Last used 3 days ago"; empty when unknown.
+    last-used: string,
+    checked: bool,
+    removable: bool,
+}
+
+export struct HistoryRow {
+    title: string,
+    when: string,
+    items: string,
+    problems: string,
+    can-undo: bool,
+    undone: bool,
 }
 
 export struct SourceChip {
@@ -195,6 +208,7 @@ component AppListItem inherits Rectangle {
 
 component OrphanListItem inherits Rectangle {
     in property <OrphanRow> item;
+    callback toggled;
     height: item.risk != "" ? 86px : 64px;
     Rectangle {
         x: 6px;
@@ -202,11 +216,21 @@ component OrphanListItem inherits Rectangle {
         width: parent.width - 12px;
         height: parent.height - 6px;
         border-radius: 12px;
-        background: touch.has-hover ? Tokens.hover : transparent;
+        background: root.item.checked ? Tokens.selected : touch.has-hover ? Tokens.hover : transparent;
         HorizontalLayout {
             padding-left: 12px;
             padding-right: 12px;
             spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    width: 20px;
+                    text: !root.item.removable ? "" : root.item.checked ? "☑" : "☐";
+                    font-size: 18px;
+                    color: root.item.checked ? Palette.accent-background : Tokens.muted;
+                    horizontal-alignment: center;
+                }
+            }
             VerticalLayout {
                 alignment: center;
                 SourceBadge { source: root.item.source; label: root.item.source-label; }
@@ -235,17 +259,157 @@ component OrphanListItem inherits Rectangle {
                     overflow: elide;
                 }
             }
-            Text {
-                width: 90px;
-                text: root.item.size;
-                font-size: 12px;
-                color: Tokens.muted;
-                horizontal-alignment: right;
-                vertical-alignment: center;
+            VerticalLayout {
+                alignment: center;
+                width: 190px;
+                spacing: 2px;
+                Text {
+                    text: root.item.size;
+                    font-size: 12px;
+                    color: Tokens.muted;
+                    horizontal-alignment: right;
+                }
+                Text {
+                    text: root.item.last-used;
+                    font-size: 11px;
+                    color: Tokens.muted;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
             }
         }
     }
-    touch := TouchArea { }
+    touch := TouchArea {
+        enabled: root.item.removable;
+        clicked => { root.toggled(); }
+    }
+}
+
+component HistoryListItem inherits Rectangle {
+    in property <HistoryRow> entry;
+    callback undo;
+    height: 72px;
+    Rectangle {
+        x: 6px;
+        y: 3px;
+        width: parent.width - 12px;
+        height: parent.height - 6px;
+        border-radius: 12px;
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 12px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: root.entry.title + "  ·  " + root.entry.when + (root.entry.undone ? "  ·  undone" : "");
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.entry.items;
+                    font-size: 12px;
+                    color: Tokens.muted;
+                    overflow: elide;
+                }
+                if root.entry.problems != "": Text {
+                    text: "⚠  " + root.entry.problems;
+                    font-size: 12px;
+                    color: Tokens.warning;
+                    overflow: elide;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Undo";
+                    enabled: root.entry.can-undo;
+                    clicked => { root.undo(); }
+                }
+            }
+        }
+    }
+}
+
+// Modal card used to confirm removals and report results.
+component Dialog inherits Rectangle {
+    in property <string> title;
+    in property <string> message;
+    in property <[string]> lines;
+    in property <[string]> warnings;
+    in property <bool> busy;
+    in property <bool> can-confirm;
+    in property <string> confirm-label;
+    callback confirm;
+    callback close;
+
+    background: #00000080;
+    TouchArea { }  // swallow clicks behind the dialog
+
+    Rectangle {
+        width: min(560px, parent.width - 48px);
+        height: min(520px, parent.height - 48px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 24px;
+        background: Palette.background;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000060;
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 14px;
+            Text {
+                text: root.title;
+                font-size: 22px;
+                font-weight: 700;
+                color: Palette.foreground;
+            }
+            Text {
+                text: root.message;
+                color: Tokens.muted;
+                wrap: word-wrap;
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for warning in root.warnings: Text {
+                        text: "⚠  " + warning;
+                        color: Tokens.warning;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    for line in root.lines: Text {
+                        text: line;
+                        color: Palette.foreground;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button {
+                    text: root.can-confirm ? "Cancel" : "Close";
+                    enabled: !root.busy;
+                    clicked => { root.close(); }
+                }
+                if root.can-confirm: Button {
+                    text: root.confirm-label;
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
 }
 
 component SectionHeading inherits Text {
@@ -382,6 +546,26 @@ export component AppWindow inherits Window {
     in-out property <bool> graphical-only: true;
     in-out property <int> selected-row: -1;
 
+    in property <int> selected-orphans;
+    in property <[HistoryRow]> history;
+
+    in property <bool> dialog-open;
+    in property <string> dialog-title;
+    in property <string> dialog-message;
+    in property <[string]> dialog-lines;
+    in property <[string]> dialog-warnings;
+    in property <bool> dialog-busy;
+    in property <bool> dialog-can-confirm;
+    in property <string> dialog-confirm-label: "Confirm";
+
+    callback orphan-toggled(int);
+    callback select-safe-orphans();
+    callback clear-orphan-selection();
+    callback remove-selected();
+    callback confirm-dialog();
+    callback close-dialog();
+    callback undo(int);
+
     callback search-changed(string);
     callback source-changed(string);
     callback graphical-only-changed(bool);
@@ -401,6 +585,7 @@ export component AppWindow inherits Window {
                 NavItem { icon: "⚠"; label: "Orphans"; active: root.page == 1; clicked => { root.page = 1; } }
                 NavItem { icon: "⌕"; label: "Install"; enabled: false; }
                 NavItem { icon: "✧"; label: "Cleanup"; enabled: false; }
+                NavItem { icon: "↶"; label: "History"; active: root.page == 3; clicked => { root.page = 3; } }
                 NavItem { icon: "ⓘ"; label: "About"; active: root.page == 2; clicked => { root.page = 2; } }
             }
         }
@@ -487,15 +672,63 @@ export component AppWindow inherits Window {
                     }
                 }
                 Text {
-                    text: "Packages, runtimes and launchers that nothing seems to need. Items marked ⚠ are listed first: check them before removing anything. This view is read-only for now.";
+                    text: "Packages, runtimes and launchers that nothing seems to need. Items marked ⚠ are listed first: check them before removing anything. Every removal can be undone from History.";
                     color: Tokens.muted;
                     wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button {
+                        text: "Select safe items";
+                        enabled: !root.scanning;
+                        clicked => { root.select-safe-orphans(); }
+                    }
+                    Button {
+                        text: "Clear selection";
+                        enabled: root.selected-orphans > 0;
+                        clicked => { root.clear-orphan-selection(); }
+                    }
+                    Button {
+                        text: "Remove selected (" + root.selected-orphans + ")";
+                        primary: true;
+                        enabled: root.selected-orphans > 0 && !root.scanning;
+                        clicked => { root.remove-selected(); }
+                    }
                 }
                 Card {
                     vertical-stretch: 1;
                     if root.scanning: ScanningMessage { }
                     if !root.scanning: ListView {
-                        for orphan in root.orphans: OrphanListItem { item: orphan; }
+                        for orphan[index] in root.orphans: OrphanListItem {
+                            item: orphan;
+                            toggled => { root.orphan-toggled(index); }
+                        }
+                    }
+                }
+            }
+
+            if root.page == 3: VerticalLayout {
+                spacing: 14px;
+                PageTitle { text: "History"; }
+                Text {
+                    text: "Everything FedPM removed. Undo reinstalls RPM packages and Flatpaks from their repositories and restores files from the trash.";
+                    color: Tokens.muted;
+                    wrap: word-wrap;
+                }
+                Card {
+                    vertical-stretch: 1;
+                    if root.history.length == 0: Text {
+                        text: "Nothing removed yet.";
+                        color: Tokens.muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if root.history.length > 0: ListView {
+                        for entry[index] in root.history: HistoryListItem {
+                            entry: entry;
+                            undo => { root.undo(index); }
+                        }
                     }
                 }
             }
@@ -523,5 +756,21 @@ export component AppWindow inherits Window {
                 overflow: elide;
             }
         }
+    }
+
+    if root.dialog-open: Dialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        title: root.dialog-title;
+        message: root.dialog-message;
+        lines: root.dialog-lines;
+        warnings: root.dialog-warnings;
+        busy: root.dialog-busy;
+        can-confirm: root.dialog-can-confirm;
+        confirm-label: root.dialog-confirm-label;
+        confirm => { root.confirm-dialog(); }
+        close => { root.close-dialog(); }
     }
 }
