@@ -71,5 +71,8 @@ src/backends/
 
 Every source implements the same `Backend` trait (`apps`, `orphans`, `details`), so adding a new source takes a single file.
 
-## Credits
-Built with [Slint](https://slint.dev), used under the Slint Royalty-free License. Its attribution requirement is met by the *About* page.
+## License
+FedPM's own source code is released into the **public domain** under [The Unlicense](LICENSE). Take it, fork it, sell it, no strings attached.
+
+### Third-party: Slint
+The UI toolkit, [Slint](https://slint.dev), is **not** public domain. FedPM uses it under the Slint Royalty-free License, which requires visible attribution in the app; the *About* page provides this through the `AboutSlint` widget. If you distribute a build or a fork, keep that attribution or pick another Slint license (GPLv3 or commercial).

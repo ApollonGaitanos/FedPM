@@ -2,6 +2,7 @@
 name = "fedpm"
 version = "0.1.0"
 edition = "2021"
+license = "Unlicense"
 description = "One place to manage every app on Fedora: RPM, Flatpak, Snap, AppImage and manual installs"
 
 [dependencies]
