@@ -1,330 +1,405 @@
-//! Εφαρμογές εγκατεστημένες «με το χέρι»: tarballs στο /opt ή ~/.local/opt,
-//! binaries στο ~/.local/bin, venvs κλπ. — ό,τι δεν ανήκει σε RPM/Flatpak/Snap/AppImage.
+//! Manually installed apps: extracted tarballs in /opt or ~/.local/opt, binaries
+//! dropped into ~/.local/bin, Python venvs, … anything no package manager tracks.
 
 use super::Backend;
 use crate::model::{App, Details, Orphan, Source};
-use crate::util::{dir_size, home, is_appimage, is_elf, rpm_owner, rpm_owners, run_lenient, user_desktop_entries, which};
+use crate::util::{
+    disk_usage, home, is_appimage, is_elf, rpm_owner, rpm_owners, run_lenient,
+    user_desktop_entries, which,
+};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub struct Manual;
 
+/// An app being assembled from several clues (binaries, folders, launchers).
 #[derive(Default)]
-struct Candidate {
+struct Found {
     name: Option<String>,
-    name_hidden: bool,
-    exec: Option<PathBuf>,
+    /// The name came from a hidden launcher; a visible one may replace it.
+    name_is_from_hidden: bool,
+    executable: Option<PathBuf>,
     gui: bool,
-    desktop: Option<PathBuf>,
-    /// Επιπλέον αρχεία της ίδιας εφαρμογής (π.χ. ~/.local/bin/uv για το ~/.local/share/uv).
-    extra: Vec<PathBuf>,
+    /// Files outside the app folder that belong to it (e.g. ~/.local/bin/uv for ~/.local/share/uv).
+    extra_files: Vec<PathBuf>,
 }
 
-/// Από ένα εκτελέσιμο βρίσκει τον «φάκελο εφαρμογής»:
-/// ~/.local/opt/blender-5.3/blender → ~/.local/opt/blender-5.3
-/// ~/.local/share/claude/versions/x → ~/.local/share/claude
-/// ~/8bitdo-tool/run.py            → ~/8bitdo-tool
-fn app_root(exec: &Path) -> PathBuf {
-    let h = home();
-    let containers = [
-        h.join(".local/opt"),
-        h.join(".local/share"),
-        h.join("opt"),
-        h.join("Applications"),
-        h.join(".tarball-installations"),
-        h.join("Unity/Hub/Editor"),
+/// Folders whose direct children are each one app.
+fn app_containers() -> Vec<PathBuf> {
+    let home = home();
+    vec![
+        home.join(".local/opt"),
+        home.join(".local/share"),
+        home.join("opt"),
+        home.join("Applications"),
+        home.join(".tarball-installations"),
+        home.join("Unity/Hub/Editor"),
         PathBuf::from("/opt"),
-    ];
-    for c in &containers {
-        if let Ok(rest) = exec.strip_prefix(c) {
-            if let Some(first) = rest.components().next() {
-                let root = c.join(first);
-                if root != exec {
-                    return root;
-                }
-            }
-        }
-    }
-    // Φάκελος κατευθείαν στο $HOME (όχι ~/.local, ~/bin κλπ).
-    if let Ok(rest) = exec.strip_prefix(&h) {
-        let first = rest.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
-        if let Some(first) = first {
-            let root = h.join(&first);
-            if root != exec && !matches!(first.as_str(), ".local" | ".config" | "bin" | ".cache") {
-                return root;
-            }
-        }
-    }
-    exec.to_path_buf()
+    ]
 }
 
-/// Μικρό shell script που απλά κάνει `exec /κάποιο/πρόγραμμα` → επιστρέφει το πρόγραμμα.
-fn follow_wrapper(p: PathBuf) -> PathBuf {
-    let small = p.metadata().map(|m| m.len() <= 4096).unwrap_or(false);
-    if !small || is_elf(&p) {
-        return p;
-    }
-    let Ok(text) = std::fs::read_to_string(&p) else { return p };
-    if !text.starts_with("#!") {
-        return p;
-    }
-    for line in text.lines().skip(1) {
-        for tok in line.split(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
-            if !tok.starts_with('/') || tok.starts_with("/usr/") || tok.starts_with("/bin/") {
-                continue;
-            }
-            if let Ok(t) = std::fs::canonicalize(tok) {
-                if t.is_file() && t != p {
-                    return t;
-                }
+/// The folder an executable's app lives in:
+/// - `~/.local/opt/blender-5.3/blender`  → `~/.local/opt/blender-5.3`
+/// - `~/.local/share/claude/versions/x`  → `~/.local/share/claude`
+/// - `~/8bitdo-tool/run.py`              → `~/8bitdo-tool`
+/// - `~/.local/bin/spf`                  → itself (a standalone binary)
+fn app_folder(executable: &Path) -> PathBuf {
+    for container in app_containers() {
+        if let Some(first) = executable
+            .strip_prefix(&container)
+            .ok()
+            .and_then(|r| r.components().next())
+        {
+            let folder = container.join(first);
+            if folder != executable {
+                return folder;
             }
         }
     }
-    p
+
+    // A project folder directly in $HOME, but never ~/.local, ~/bin and friends.
+    let home = home();
+    if let Some(first) = executable
+        .strip_prefix(&home)
+        .ok()
+        .and_then(|r| r.components().next())
+    {
+        let first = first.as_os_str().to_string_lossy();
+        let folder = home.join(first.as_ref());
+        if folder != executable
+            && !matches!(first.as_ref(), ".local" | ".config" | ".cache" | "bin")
+        {
+            return folder;
+        }
+    }
+    executable.to_path_buf()
 }
 
-fn pretty_name(root: &Path) -> String {
-    root.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+/// A tiny shell script that only does `exec /some/program "$@"` resolves to that program.
+fn follow_launcher_script(path: PathBuf) -> PathBuf {
+    let is_small = path.metadata().is_ok_and(|m| m.len() <= 4096);
+    if !is_small || is_elf(&path) {
+        return path;
+    }
+    let Ok(script) = std::fs::read_to_string(&path) else {
+        return path;
+    };
+    if !script.starts_with("#!") {
+        return path;
+    }
+    let target = script
+        .lines()
+        .skip(1)
+        .flat_map(|line| line.split(|c: char| c.is_whitespace() || c == '"' || c == '\''))
+        .filter(|word| {
+            word.starts_with('/') && !word.starts_with("/usr/") && !word.starts_with("/bin/")
+        })
+        .filter_map(|word| std::fs::canonicalize(word).ok())
+        .find(|candidate| candidate.is_file() && *candidate != path);
+    target.unwrap_or(path)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// "blender-5.3.0-linux-x64" → "5.3.0", "6000.3.9f1" → "6000.3.9f1"
-fn version_from_dir(root: &Path) -> String {
-    if !root.is_dir() {
+fn version_in_folder_name(folder: &Path) -> String {
+    if !folder.is_dir() {
         return String::new();
     }
-    pretty_name(root)
+    file_name(folder)
         .split(['-', '_'])
-        .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()) && t.contains('.'))
-        .unwrap_or("")
+        .find(|part| part.starts_with(|c: char| c.is_ascii_digit()) && part.contains('.'))
+        .unwrap_or_default()
         .to_string()
 }
 
-fn is_empty_dir(p: &Path) -> bool {
-    std::fs::read_dir(p).map(|mut r| r.next().is_none()).unwrap_or(false)
+fn is_empty_folder(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
-fn collect() -> BTreeMap<PathBuf, Candidate> {
-    let h = home();
-    let mut roots: BTreeMap<PathBuf, Candidate> = BTreeMap::new();
+fn is_unreadable_folder(path: &Path) -> bool {
+    path.is_dir() && std::fs::read_dir(path).is_err()
+}
 
-    // 1. ~/.local/bin, ~/bin
-    for dir in [h.join(".local/bin"), h.join("bin")] {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.filter_map(|e| e.ok()) {
-            let Ok(target) = std::fs::canonicalize(e.path()) else { continue };
-            if !target.is_file() || is_appimage(&target) {
-                continue;
+fn executable_target(path: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(path).ok()?;
+    if !resolved.is_file() || is_appimage(&resolved) {
+        return None;
+    }
+    let resolved = follow_launcher_script(resolved);
+    (!resolved.starts_with("/usr") && !is_appimage(&resolved)).then_some(resolved)
+}
+
+/// Finds every manually installed app, keyed by its folder (or file).
+fn discover() -> BTreeMap<PathBuf, Found> {
+    let home = home();
+    let mut apps: BTreeMap<PathBuf, Found> = BTreeMap::new();
+
+    // Programs in the user's bin folders.
+    for bin_dir in [home.join(".local/bin"), home.join("bin")] {
+        let Ok(entries) = std::fs::read_dir(&bin_dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            if let Some(executable) = executable_target(&entry.path()) {
+                apps.entry(app_folder(&executable))
+                    .or_default()
+                    .executable
+                    .get_or_insert(executable);
             }
-            let target = follow_wrapper(target);
-            if target.starts_with("/usr") || is_appimage(&target) {
-                continue;
-            }
-            let c = roots.entry(app_root(&target)).or_default();
-            c.exec.get_or_insert(target);
         }
     }
 
-    // 2. Φάκελοι στο /opt, ~/.local/opt, ~/opt, ~/.tarball-installations
-    for dir in [PathBuf::from("/opt"), h.join(".local/opt"), h.join("opt"), h.join(".tarball-installations")] {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.filter_map(|e| e.ok()) {
-            if e.path().is_dir() {
-                roots.entry(e.path()).or_default();
-            }
+    // Extracted tarballs.
+    for dir in [
+        PathBuf::from("/opt"),
+        home.join(".local/opt"),
+        home.join("opt"),
+        home.join(".tarball-installations"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()) {
+            apps.entry(entry.path()).or_default();
         }
     }
 
-    // 3. .desktop του χρήστη που δείχνουν σε εκτελέσιμο εκτός /usr
-    for de in user_desktop_entries() {
-        if de.is_launcher_shortcut() {
+    // Menu launchers that start something outside /usr.
+    for launcher in user_desktop_entries() {
+        if launcher.is_foreign_launcher() {
             continue;
         }
-        let Some(prog) = de.program() else { continue };
-        let Some(path) = which(&prog).and_then(|p| std::fs::canonicalize(p).ok()) else { continue };
-        let path = follow_wrapper(path);
-        if path.starts_with("/usr") || is_appimage(&path) {
+        let Some(executable) = launcher
+            .program()
+            .and_then(|p| which(&p))
+            .and_then(|p| executable_target(&p))
+        else {
+            continue;
+        };
+        let app = apps.entry(app_folder(&executable)).or_default();
+        app.executable.get_or_insert(executable);
+        app.gui = true;
+        let better_name = app.name.is_none() || (app.name_is_from_hidden && !launcher.hidden);
+        if !launcher.name.is_empty() && better_name {
+            app.name = Some(launcher.name.clone());
+            app.name_is_from_hidden = launcher.hidden;
+        }
+    }
+
+    // ~/.local/bin/<x> next to ~/.local/share/<x> is one app (e.g. uv).
+    let bin = home.join(".local/bin");
+    let share = home.join(".local/share");
+    let standalone: Vec<PathBuf> = apps
+        .keys()
+        .filter(|p| p.parent() == Some(bin.as_path()))
+        .cloned()
+        .collect();
+    for binary in standalone {
+        let data = share.join(file_name(&binary));
+        if !apps.contains_key(&data) {
             continue;
         }
-        let c = roots.entry(app_root(&path)).or_default();
-        c.exec.get_or_insert(path);
-        // Προτιμάμε το όνομα από ορατό .desktop· το NoDisplay μόνο ως εφεδρικό.
-        if !de.name.is_empty() && (c.name.is_none() || (c.name_hidden && !de.hidden)) {
-            c.name = Some(de.name.clone());
-            c.name_hidden = de.hidden;
-        }
-        c.gui = true;
-        c.desktop.get_or_insert(de.path.clone());
-    }
-
-    // 4. ~/.local/bin/<x> + ~/.local/share/<x> = μία εφαρμογή (π.χ. uv).
-    let bin = h.join(".local/bin");
-    let share = h.join(".local/share");
-    let singles: Vec<PathBuf> = roots.keys().filter(|p| p.parent() == Some(bin.as_path())).cloned().collect();
-    for b in singles {
-        let data = share.join(b.file_name().unwrap_or_default());
-        if roots.contains_key(&data) {
-            let single = roots.remove(&b).unwrap_or_default();
-            let target = roots.get_mut(&data).expect("checked above");
-            target.exec = Some(b.clone());
-            target.gui |= single.gui;
-            target.extra.push(b);
+        let gui = apps.remove(&binary).is_some_and(|b| b.gui);
+        if let Some(app) = apps.get_mut(&data) {
+            app.executable = Some(binary.clone());
+            app.gui |= gui;
+            app.extra_files.push(binary);
         }
     }
 
-    // Πετάμε ό,τι ανήκει σε RPM (π.χ. /opt/google/chrome).
-    let paths: Vec<PathBuf> = roots.keys().cloned().collect();
-    let owned = rpm_owners(&paths);
-    for (p, o) in paths.iter().zip(owned) {
-        let rpm_inside = o.is_some() || (p.is_dir() && any_child_rpm_owned(p));
-        if rpm_inside {
-            roots.remove(p);
+    // Drop anything an RPM package owns (e.g. /opt/google holds Chrome's RPM files).
+    let paths: Vec<PathBuf> = apps.keys().cloned().collect();
+    for (path, owner) in paths.iter().zip(rpm_owners(&paths)) {
+        if owner.is_some() || (path.is_dir() && has_rpm_owned_child(path)) {
+            apps.remove(path);
         }
     }
-    roots
+    apps
 }
 
-fn any_child_rpm_owned(dir: &Path) -> bool {
-    let Ok(rd) = std::fs::read_dir(dir) else { return false };
-    rd.filter_map(|e| e.ok()).take(3).any(|e| rpm_owner(&e.path()).is_some())
+fn has_rpm_owned_child(folder: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .take(3)
+        .any(|e| rpm_owner(&e.path()).is_some())
 }
 
-/// Εκτελέσιμα ELF μέσα στον φάκελο (για να βρούμε βιβλιοθήκες).
-fn elf_binaries(app: &App) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if !app.meta.is_empty() {
-        let p = PathBuf::from(&app.meta);
-        if is_elf(&p) {
-            out.push(p);
-        }
+/// A handful of ELF executables belonging to the app, to inspect their libraries.
+fn elf_executables(app: &App) -> Vec<PathBuf> {
+    const LIMIT: usize = 6;
+    let mut found: Vec<PathBuf> = Vec::new();
+    let main = PathBuf::from(&app.meta);
+    if !app.meta.is_empty() && is_elf(&main) {
+        found.push(main);
     }
-    let root = PathBuf::from(&app.id);
-    if root.is_dir() {
-        use std::os::unix::fs::PermissionsExt;
-        for e in walkdir::WalkDir::new(&root).max_depth(2).into_iter().filter_map(|e| e.ok()) {
-            if out.len() >= 6 {
+    let folder = PathBuf::from(&app.id);
+    if folder.is_dir() {
+        for entry in walkdir::WalkDir::new(&folder)
+            .max_depth(2)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if found.len() >= LIMIT {
                 break;
             }
-            let p = e.path();
-            let exec = e.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false);
-            if exec && is_elf(p) && !out.iter().any(|o| o == p) {
-                out.push(p.to_path_buf());
+            let executable = entry
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+            if executable && is_elf(entry.path()) && !found.iter().any(|f| f == entry.path()) {
+                found.push(entry.path().to_path_buf());
             }
         }
     }
-    out
+    found
 }
 
 impl Backend for Manual {
-    fn source(&self) -> Source {
-        Source::Manual
-    }
-
     fn available(&self) -> bool {
         true
     }
 
     fn apps(&self) -> Result<Vec<App>> {
-        Ok(collect()
+        Ok(discover()
             .into_iter()
-            .filter(|(root, _)| !is_empty_dir(root))
-            .map(|(root, c)| {
-                let kind = if root.is_dir() && std::fs::read_dir(&root).is_err() {
-                    "Φάκελος χωρίς δικαίωμα ανάγνωσης (root)"
-                } else if root.join("pyvenv.cfg").exists() || root.join("venv/pyvenv.cfg").exists() {
-                    "Python venv"
-                } else if root.is_dir() {
-                    "Φάκελος (tar/zip)"
+            .filter(|(folder, _)| !is_empty_folder(folder))
+            .map(|(folder, found)| {
+                let kind = if is_unreadable_folder(&folder) {
+                    "Folder (readable by root only)"
+                } else if folder.join("pyvenv.cfg").exists()
+                    || folder.join("venv/pyvenv.cfg").exists()
+                {
+                    "Python virtual environment"
+                } else if folder.is_dir() {
+                    "Extracted archive (tar/zip)"
                 } else {
-                    "Μεμονωμένο εκτελέσιμο"
+                    "Standalone executable"
                 };
+                let size = (!is_unreadable_folder(&folder)).then(|| {
+                    disk_usage(&folder)
+                        + found.extra_files.iter().map(|f| disk_usage(f)).sum::<u64>()
+                });
                 App {
                     source: Source::Manual,
-                    id: root.to_string_lossy().into_owned(),
-                    name: c.name.unwrap_or_else(|| pretty_name(&root)),
-                    version: version_from_dir(&root),
-                    // Φάκελος χωρίς δικαίωμα ανάγνωσης (π.χ. root-only) → άγνωστο μέγεθος.
-                    size: (!root.is_dir() || std::fs::read_dir(&root).is_ok())
-                        .then(|| dir_size(&root) + c.extra.iter().map(|p| dir_size(p)).sum::<u64>()),
-                    location: root.to_string_lossy().into_owned(),
+                    id: folder.to_string_lossy().into_owned(),
+                    name: found.name.unwrap_or_else(|| file_name(&folder)),
+                    version: version_in_folder_name(&folder),
+                    size,
+                    location: folder.to_string_lossy().into_owned(),
                     summary: kind.into(),
-                    gui: c.gui,
-                    meta: c.exec.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                    gui: found.gui,
+                    meta: found
+                        .executable
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
                 }
             })
             .collect())
     }
 
-    /// Συντομεύσεις μενού που δείχνουν σε προγράμματα που δεν υπάρχουν πια.
+    /// Empty leftover folders and menu launchers pointing to programs that are gone.
     fn orphans(&self) -> Result<Vec<Orphan>> {
-        let empty_dirs = collect().into_keys().filter(|p| is_empty_dir(p)).map(|p| Orphan {
-            source: Source::Manual,
-            name: p.display().to_string(),
-            version: String::new(),
-            size: Some(0),
-            reason: "Κενός φάκελος — κατάλοιπο από απεγκατάσταση".into(),
-        });
-        let broken = user_desktop_entries()
-            .into_iter()
-            .filter(|de| !de.is_launcher_shortcut())
-            .filter(|de| de.program().is_some_and(|p| which(&p).is_none()))
-            .map(|de| Orphan {
+        let empty_folders = discover()
+            .into_keys()
+            .filter(|path| is_empty_folder(path))
+            .map(|path| Orphan {
                 source: Source::Manual,
-                name: if de.name.is_empty() { de.path.display().to_string() } else { de.name.clone() },
+                id: path.to_string_lossy().into_owned(),
+                name: path.display().to_string(),
                 version: String::new(),
-                size: de.path.metadata().ok().map(|m| m.len()),
-                reason: format!(
-                    "Σπασμένη συντόμευση: το «{}» δεν υπάρχει ({})",
-                    de.program().unwrap_or_default(),
-                    de.path.display()
-                ),
+                size: Some(0),
+                reason: "Empty folder left behind by an uninstall".into(),
+                risk: None,
             });
-        Ok(empty_dirs.chain(broken).collect())
+
+        let broken_launchers = user_desktop_entries()
+            .into_iter()
+            .filter(|launcher| !launcher.is_foreign_launcher())
+            .filter(|launcher| launcher.program().is_some_and(|p| which(&p).is_none()))
+            .map(|launcher| Orphan {
+                source: Source::Manual,
+                id: launcher.path.to_string_lossy().into_owned(),
+                name: if launcher.name.is_empty() {
+                    file_name(&launcher.path)
+                } else {
+                    launcher.name.clone()
+                },
+                version: String::new(),
+                size: launcher.path.metadata().ok().map(|m| m.len()),
+                reason: format!(
+                    "Broken menu launcher: \"{}\" no longer exists ({})",
+                    launcher.program().unwrap_or_default(),
+                    launcher.path.display()
+                ),
+                risk: None,
+            });
+
+        Ok(empty_folders.chain(broken_launchers).collect())
     }
 
-    /// Ποια πακέτα RPM του συστήματος χρησιμοποιεί (μέσω των βιβλιοθηκών που φορτώνει).
+    /// The system RPM packages the app really uses, found through the libraries it loads.
     fn details(&self, app: &App) -> Result<Details> {
-        let mut d = Details::default();
-        let bins = elf_binaries(app);
-        if bins.is_empty() {
-            d.notes.push("Δεν βρέθηκε εκτελέσιμο ELF (π.χ. script) — δεν μπορούν να βρεθούν εξαρτήσεις.".into());
-            return Ok(d);
+        let mut details = Details::default();
+        let executables = elf_executables(app);
+        if executables.is_empty() {
+            details.notes.push("No native executable found (it may be a script), so its libraries can't be inspected.".into());
+            return Ok(details);
         }
 
-        let mut libs: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut libraries: BTreeSet<PathBuf> = BTreeSet::new();
         let mut missing: BTreeSet<String> = BTreeSet::new();
-        for b in &bins {
-            let out = run_lenient("ldd", &[b.to_string_lossy().into_owned()]).unwrap_or_default();
-            for line in out.lines() {
-                let line = line.trim();
+        for executable in &executables {
+            for line in run_lenient("ldd", &[executable.to_string_lossy().into_owned()])
+                .lines()
+                .map(str::trim)
+            {
                 if line.contains("not found") {
                     missing.insert(line.split_whitespace().next().unwrap_or(line).to_string());
-                } else if let Some((_, rest)) = line.split_once("=> ") {
-                    if let Some(p) = rest.split_whitespace().next() {
-                        libs.insert(PathBuf::from(p));
-                    }
+                } else if let Some(path) = line
+                    .split_once("=> ")
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                {
+                    libraries.insert(PathBuf::from(path));
                 }
             }
         }
 
-        let root = PathBuf::from(&app.id);
-        let (bundled, system): (Vec<_>, Vec<_>) = libs.into_iter().partition(|l| l.starts_with(&root));
-        let owners = rpm_owners(&system);
-        d.uses = owners.into_iter().flatten().collect::<BTreeSet<_>>().into_iter().collect();
+        let folder = PathBuf::from(&app.id);
+        let (bundled, system): (Vec<PathBuf>, Vec<PathBuf>) = libraries
+            .into_iter()
+            .partition(|lib| lib.starts_with(&folder));
+        details.uses = rpm_owners(&system)
+            .into_iter()
+            .flatten()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
 
-        d.notes.push(format!(
-            "Αναλύθηκαν {} εκτελέσιμα · {} βιβλιοθήκες συστήματος · {} δικές της (bundled).",
-            bins.len(),
+        details.notes.push(format!(
+            "Inspected {} executable(s): {} system libraries, {} bundled with the app.",
+            executables.len(),
             system.len(),
             bundled.len()
         ));
         if !missing.is_empty() {
-            d.notes.push(format!(
-                "⚠ Λείπουν βιβλιοθήκες: {}",
+            details.notes.push(format!(
+                "⚠ Missing libraries: {}",
                 missing.into_iter().collect::<Vec<_>>().join(", ")
             ));
         }
-        d.notes.push("Τα πακέτα αυτά δεν είναι δηλωμένα ως εξαρτήσεις — αν τα σβήσεις, η εφαρμογή μπορεί να σπάσει.".into());
-        Ok(d)
+        details.notes.push(
+            "dnf doesn't know this app needs these packages. Removing one of them may break it."
+                .into(),
+        );
+        Ok(details)
     }
 }

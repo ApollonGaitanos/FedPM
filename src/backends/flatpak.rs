@@ -1,3 +1,5 @@
+//! Flatpak apps and runtimes, system and user installations.
+
 use super::Backend;
 use crate::model::{App, Details, Orphan, Source};
 use crate::util::{parse_size, run, which};
@@ -7,84 +9,101 @@ use std::collections::HashSet;
 pub struct Flatpak;
 
 #[derive(Clone, Debug)]
-struct Ref {
+struct Installed {
     id: String,
-    branch: String,
-    /// π.χ. "org.kde.Platform/x86_64/6.10"
-    full: String,
-    installation: String,
     name: String,
     version: String,
     size: Option<u64>,
+    /// The runtime an app runs on, e.g. "org.kde.Platform/x86_64/6.10".
     runtime: String,
+    /// "system" or "user".
+    installation: String,
+    /// Full ref, e.g. "org.kde.Platform/x86_64/6.10".
+    reference: String,
+    branch: String,
 }
 
-fn list(kind: &str) -> Result<Vec<Ref>> {
-    let out = run(
-        "flatpak",
-        &[
-            "list",
-            kind,
-            "--columns=application,name,version,size,runtime,installation,ref,branch",
-        ],
-    )?;
+fn list(kind: &str) -> Result<Vec<Installed>> {
+    let columns = "--columns=application,name,version,size,runtime,installation,ref,branch";
+    let out = run("flatpak", &["list", kind, columns])?;
     Ok(out
         .lines()
-        .filter_map(|l| {
-            let c: Vec<&str> = l.split('\t').collect();
-            (c.len() >= 8).then(|| Ref {
-                id: c[0].into(),
-                name: c[1].into(),
-                version: c[2].into(),
-                size: parse_size(c[3]),
-                runtime: c[4].into(),
-                installation: c[5].into(),
-                full: c[6].into(),
-                branch: c[7].into(),
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            (f.len() >= 8).then(|| Installed {
+                id: f[0].into(),
+                name: f[1].into(),
+                version: f[2].into(),
+                size: parse_size(f[3]),
+                runtime: f[4].into(),
+                installation: f[5].into(),
+                reference: f[6].into(),
+                branch: f[7].into(),
             })
         })
         .collect())
 }
 
-/// Extension points που δηλώνει ένα ref: (id επέκτασης, αποδεκτές εκδόσεις).
-fn extension_points(r: &Ref) -> Vec<(String, Vec<String>)> {
-    let inst = format!("--{}", r.installation);
-    let Ok(meta) = run("flatpak", &["info", &inst, "--show-metadata", &r.full]) else {
-        return vec![];
+/// An extension point declared in a ref's metadata, e.g.
+/// `[Extension org.freedesktop.Platform.GL]` with `versions = 25.08;25.08-extra`.
+struct ExtensionPoint {
+    id: String,
+    versions: Vec<String>,
+}
+
+impl ExtensionPoint {
+    fn accepts(&self, runtime: &Installed) -> bool {
+        let id_matches = runtime.id == self.id || runtime.id.starts_with(&format!("{}.", self.id));
+        id_matches && self.versions.contains(&runtime.branch)
+    }
+}
+
+fn extension_points(item: &Installed) -> Vec<ExtensionPoint> {
+    let installation = format!("--{}", item.installation);
+    let Ok(metadata) = run(
+        "flatpak",
+        &["info", &installation, "--show-metadata", &item.reference],
+    ) else {
+        return Vec::new();
     };
+
     let mut points = Vec::new();
-    let mut cur: Option<(String, Vec<String>)> = None;
-    for line in meta.lines() {
-        let line = line.trim();
+    let mut current: Option<ExtensionPoint> = None;
+    for line in metadata.lines().map(str::trim) {
         if line.starts_with('[') {
-            points.extend(cur.take());
-            if let Some(id) = line.strip_prefix("[Extension ").and_then(|s| s.strip_suffix(']')) {
-                cur = Some((id.to_string(), vec![]));
-            }
-        } else if let (Some((_, versions)), Some((k, v))) = (cur.as_mut(), line.split_once('=')) {
-            // Το flatpak γράφει άλλοτε "key=value" κι άλλοτε "key = value".
-            match k.trim() {
-                "versions" | "version" => versions.extend(
-                    v.split(';').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-                ),
-                _ => {}
+            points.extend(current.take());
+            current = line
+                .strip_prefix("[Extension ")
+                .and_then(|rest| rest.strip_suffix(']'))
+                .map(|id| ExtensionPoint {
+                    id: id.to_string(),
+                    versions: Vec::new(),
+                });
+        } else if let (Some(point), Some((key, value))) = (current.as_mut(), line.split_once('=')) {
+            // Metadata uses both "key=value" and "key = value".
+            if matches!(key.trim(), "version" | "versions") {
+                point.versions.extend(
+                    value
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(String::from),
+                );
             }
         }
     }
-    points.extend(cur);
-    for (_, v) in points.iter_mut() {
-        if v.is_empty() {
-            v.push(r.branch.clone());
+    points.extend(current);
+
+    // Without an explicit version, an extension must match the declaring ref's branch.
+    for point in &mut points {
+        if point.versions.is_empty() {
+            point.versions.push(item.branch.clone());
         }
     }
     points
 }
 
 impl Backend for Flatpak {
-    fn source(&self) -> Source {
-        Source::Flatpak
-    }
-
     fn available(&self) -> bool {
         which("flatpak").is_some()
     }
@@ -92,43 +111,43 @@ impl Backend for Flatpak {
     fn apps(&self) -> Result<Vec<App>> {
         Ok(list("--app")?
             .into_iter()
-            .map(|r| App {
+            .map(|app| App {
                 source: Source::Flatpak,
-                id: r.full.clone(),
-                name: r.name,
-                version: r.version,
-                size: r.size,
-                location: format!("{} · {}", r.installation, r.id),
+                id: app.reference,
+                location: format!("{} · {}", app.installation, app.id),
+                name: app.name,
+                version: app.version,
+                size: app.size,
                 summary: String::new(),
                 gui: true,
-                meta: r.runtime,
+                meta: app.runtime,
             })
             .collect())
     }
 
-    /// Runtimes/επεκτάσεις που δεν τις χρειάζεται καμία εφαρμογή.
-    /// Ξεκινάμε από τα apps και τα runtimes τους και ακολουθούμε τα
-    /// [Extension …] των metadata μέχρι να μη βρεθεί τίποτα νέο.
+    /// Runtimes and extensions no installed app can reach.
+    ///
+    /// Starting from the apps and their runtimes, follow every `[Extension …]`
+    /// declaration until nothing new is found. Whatever is left over is unused.
+    /// This keeps GL drivers and codecs that a KDE/GNOME runtime pulls in.
     fn orphans(&self) -> Result<Vec<Orphan>> {
         let apps = list("--app")?;
         let runtimes = list("--runtime")?;
 
-        let mut used: HashSet<String> = HashSet::new();
-        let mut queue: Vec<Ref> = apps.clone();
-        for a in &apps {
-            if let Some(rt) = runtimes.iter().find(|r| r.full == a.runtime) {
-                if used.insert(rt.full.clone()) {
-                    queue.push(rt.clone());
+        let mut reachable: HashSet<String> = HashSet::new();
+        let mut to_visit: Vec<Installed> = apps.clone();
+        for app in &apps {
+            if let Some(runtime) = runtimes.iter().find(|r| r.reference == app.runtime) {
+                if reachable.insert(runtime.reference.clone()) {
+                    to_visit.push(runtime.clone());
                 }
             }
         }
-
-        while let Some(r) = queue.pop() {
-            for (ext, versions) in extension_points(&r) {
-                for rt in &runtimes {
-                    let id_match = rt.id == ext || rt.id.starts_with(&format!("{ext}."));
-                    if id_match && versions.contains(&rt.branch) && used.insert(rt.full.clone()) {
-                        queue.push(rt.clone());
+        while let Some(item) = to_visit.pop() {
+            for point in extension_points(&item) {
+                for runtime in runtimes.iter().filter(|r| point.accepts(r)) {
+                    if reachable.insert(runtime.reference.clone()) {
+                        to_visit.push(runtime.clone());
                     }
                 }
             }
@@ -136,34 +155,38 @@ impl Backend for Flatpak {
 
         Ok(runtimes
             .into_iter()
-            .filter(|r| !used.contains(&r.full))
+            .filter(|r| !reachable.contains(&r.reference))
             .map(|r| Orphan {
                 source: Source::Flatpak,
+                id: r.reference.clone(),
                 name: format!("{} ({})", r.id, r.branch),
                 version: r.version,
                 size: r.size,
-                reason: "Runtime/επέκταση που δεν τη χρησιμοποιεί καμία εφαρμογή".into(),
+                reason: "Runtime or extension that no installed app uses".into(),
+                risk: None,
             })
             .collect())
     }
 
     fn details(&self, app: &App) -> Result<Details> {
-        let mut d = Details::default();
+        let mut details = Details::default();
         if !app.meta.is_empty() {
-            d.uses.push(format!("Runtime: {}", app.meta));
+            details.uses.push(format!("Runtime: {}", app.meta));
         }
-        d.used_by = list("--app")?
+        details.used_by = list("--app")?
             .into_iter()
-            .filter(|a| a.runtime == app.meta && a.full != app.id)
-            .map(|a| format!("{} (μοιράζεται το ίδιο runtime)", a.name))
+            .filter(|other| other.runtime == app.meta && other.reference != app.id)
+            .map(|other| format!("{} (shares the same runtime)", other.name))
             .collect();
-        d.notes.push(
-            "Οι εφαρμογές Flatpak τρέχουν σε sandbox και δεν χρησιμοποιούν πακέτα RPM του συστήματος."
-                .into(),
-        );
-        if d.used_by.is_empty() {
-            d.notes.push("Είναι η μόνη εφαρμογή σε αυτό το runtime· αν τη διαγράψεις, το runtime θα μείνει ορφανό.".into());
+
+        details
+            .notes
+            .push("Runs sandboxed and doesn't use any of the system's RPM packages.".into());
+        if details.used_by.is_empty() {
+            details.notes.push(
+                "It's the only app on this runtime: removing it leaves the runtime unused.".into(),
+            );
         }
-        Ok(d)
+        Ok(details)
     }
 }

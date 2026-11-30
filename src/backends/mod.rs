@@ -1,5 +1,8 @@
+//! One backend per installation source, all behind the same trait.
+
 use crate::model::{App, Details, Inventory, Orphan, Source, Status};
 use anyhow::Result;
+use std::collections::BTreeMap;
 
 mod appimage;
 mod flatpak;
@@ -7,11 +10,10 @@ mod manual;
 mod rpm;
 mod snap;
 
-/// Κοινή διεπαφή για κάθε πηγή εφαρμογών.
-/// Στο MVP όλα είναι read-only· η εγκατάσταση/διαγραφή θα μπει εδώ αργότερα.
+/// What every installation source must provide.
+/// Read-only for now; install and remove operations will be added here.
 pub trait Backend: Send + Sync {
-    fn source(&self) -> Source;
-    /// Αν το εργαλείο υπάρχει στο σύστημα (π.χ. `snap`).
+    /// Whether the underlying tool exists on this system (e.g. `snap`).
     fn available(&self) -> bool;
     fn apps(&self) -> Result<Vec<App>>;
     fn orphans(&self) -> Result<Vec<Orphan>>;
@@ -28,50 +30,96 @@ pub fn backend_for(source: Source) -> Box<dyn Backend> {
     }
 }
 
-/// Σαρώνει όλες τις πηγές παράλληλα.
+/// Scans every source in parallel and cross-checks the results.
 pub fn scan_all() -> Inventory {
-    let results: Vec<_> = std::thread::scope(|s| {
-        let handles: Vec<_> = Source::ALL
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = Source::ALL
             .iter()
-            .map(|&src| s.spawn(move || scan_one(src)))
+            .map(|&source| scope.spawn(move || scan_source(source)))
             .collect();
-        handles.into_iter().map(|h| h.join().expect("scan thread panicked")).collect()
+        workers
+            .into_iter()
+            .map(|w| w.join().expect("scan thread panicked"))
+            .collect()
     });
 
-    let mut inv = Inventory::default();
+    let mut inventory = Inventory::default();
     for (apps, orphans, status) in results {
-        inv.apps.extend(apps);
-        inv.orphans.extend(orphans);
-        inv.statuses.push(status);
+        inventory.apps.extend(apps);
+        inventory.orphans.extend(orphans);
+        inventory.statuses.push(status);
     }
-    inv.apps.sort_by_key(|a| a.name.to_lowercase());
-    inv.orphans.sort_by(|a, b| b.size.cmp(&a.size));
-    inv
+
+    flag_orphans_used_by_manual_apps(&mut inventory);
+
+    inventory.apps.sort_by_key(|app| app.name.to_lowercase());
+    // Risky items first, then the biggest ones.
+    inventory.orphans.sort_by(|a, b| {
+        b.risk
+            .is_some()
+            .cmp(&a.risk.is_some())
+            .then(b.size.cmp(&a.size))
+    });
+    inventory
 }
 
-fn scan_one(src: Source) -> (Vec<App>, Vec<Orphan>, Status) {
-    let b = backend_for(src);
-    if !b.available() {
-        let status = Status { source: src, ok: false, message: "δεν είναι εγκατεστημένο".into() };
-        return (vec![], vec![], status);
+fn scan_source(source: Source) -> (Vec<App>, Vec<Orphan>, Status) {
+    let backend = backend_for(source);
+    if !backend.available() {
+        let status = Status {
+            source,
+            ok: false,
+            message: "not installed".into(),
+        };
+        return (Vec::new(), Vec::new(), status);
     }
+
     let mut errors = Vec::new();
-    let apps = b.apps().unwrap_or_else(|e| {
+    let apps = backend.apps().unwrap_or_else(|e| {
         errors.push(e.to_string());
-        vec![]
+        Vec::new()
     });
-    let orphans = b.orphans().unwrap_or_else(|e| {
+    let orphans = backend.orphans().unwrap_or_else(|e| {
         errors.push(e.to_string());
-        vec![]
+        Vec::new()
     });
     let status = Status {
-        source: src,
+        source,
         ok: errors.is_empty(),
         message: if errors.is_empty() {
-            format!("{} εφαρμογές", apps.len())
+            format!("{} apps", apps.len())
         } else {
             errors.join("; ")
         },
     };
     (apps, orphans, status)
+}
+
+/// dnf only knows about RPM dependencies. A tarball app that links against a system
+/// library is invisible to it, so dnf may call that library "unneeded". Catch those.
+fn flag_orphans_used_by_manual_apps(inventory: &mut Inventory) {
+    let manual = backend_for(Source::Manual);
+    let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for app in inventory.apps.iter().filter(|a| a.source == Source::Manual) {
+        if let Ok(details) = manual.details(app) {
+            for package in details.uses {
+                users.entry(package).or_default().push(app.name.clone());
+            }
+        }
+    }
+
+    for orphan in inventory
+        .orphans
+        .iter_mut()
+        .filter(|o| o.source == Source::Rpm)
+    {
+        if let Some(apps) = users.get(&orphan.id) {
+            orphan.risk =
+                Some(format!(
+                "Used by {} (installed manually), which dnf can't see. Removing it will break {}.",
+                apps.join(", "),
+                if apps.len() == 1 { "that app" } else { "those apps" }
+            ));
+        }
+    }
 }

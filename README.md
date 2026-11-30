@@ -26,7 +26,7 @@ Filter by source, search by name, and hide non-GUI RPM packages with one click.
 - **AppImage / Snap:** shown as self-contained, with notes on what they still need (FUSE, base snaps, interfaces).
 
 ### Orphans
-- RPM dependencies nothing needs anymore (`dnf repoquery --unneeded`).
+- RPM dependencies nothing needs anymore (`dnf repoquery --unneeded`), each with a second opinion: packages that ship commands you may run yourself, 32-bit libraries games may load silently, and libraries your manually installed apps link against are flagged for review instead of being presented as safe.
 - Flatpak runtimes and extensions no app uses. FedPM follows the `[Extension …]` metadata of every runtime in use, so GL drivers and codecs needed by the KDE or GNOME runtimes are **not** reported as unused.
 - Disabled old snap revisions.
 - Broken menu shortcuts (`.desktop` files pointing to programs that no longer exist).
